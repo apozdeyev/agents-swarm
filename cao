@@ -19,8 +19,8 @@ PROBE_CODEX='timeout 90 codex exec --ephemeral --skip-git-repo-check -s read-onl
 # both blamed the network for a dead login whenever a filter blocked the unused one.
 # The rule is the one Codex 0.157.1 was seen to apply: `auth_mode` decides when it is
 # set, and without it (absent or null) a stored key wins, even an empty one, even over
-# tokens. Parsed, not grepped: the file's spacing is not ours to rely on. No single
-# quote may appear in this string, `status` splices it into one.
+# tokens. Parsed, not grepped: the file's spacing is not ours to rely on. The Python
+# sits in a double-quoted sh argument: escape any `"` in it, keep `$` and backticks out.
 CODEX_HOST='python3 -c "import json,os
 try:
   a=json.load(open(os.path.expanduser(\"~/.codex/auth.json\")))
