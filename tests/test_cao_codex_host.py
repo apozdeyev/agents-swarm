@@ -15,8 +15,12 @@ import tempfile
 import unittest
 
 CAO = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "cao")
+# The value sh assigns, not the text between the quotes: a stray `'` in the Python ends
+# the literal early, and only the shell's own reading of the line shows that.
 with open(CAO) as f:
-    CODEX_HOST = re.search(r"^CODEX_HOST='(.*?)'$", f.read(), re.S | re.M).group(1)
+    _ASSIGNMENT = re.search(r"^CODEX_HOST='.*?'$", f.read(), re.S | re.M).group(0)
+CODEX_HOST = subprocess.run(["sh", "-c", _ASSIGNMENT + '\nprintf %s "$CODEX_HOST"'],
+                            capture_output=True, text=True, timeout=30).stdout
 
 API, CHATGPT = "api.openai.com", "chatgpt.com"
 TOKENS = '"tokens":{"id_token":"x","access_token":"x","refresh_token":"r","account_id":"a"}'
