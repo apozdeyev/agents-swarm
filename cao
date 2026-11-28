@@ -14,6 +14,21 @@ C="cao"   # service and container name
 PROBE_CLAUDE='timeout 60 claude -p ok --model claude-haiku-4-5-20251001 </dev/null >/dev/null 2>&1'
 PROBE_CODEX='timeout 90 codex exec --ephemeral --skip-git-repo-check -s read-only -m gpt-6-astra -c model_reasoning_effort=low ok </dev/null >/dev/null 2>&1'
 
+# Prints the one host Codex talks to, run inside the container: api.openai.com for an
+# API-key login, chatgpt.com for the ChatGPT login `./cao login-codex` makes. Resolving
+# both blamed the network for a dead login whenever a filter blocked the unused one.
+# The rule is the one Codex 0.157.1 was seen to apply: `auth_mode` decides when it is
+# set, and without it (absent or null) a stored key wins, even an empty one, even over
+# tokens. Parsed, not grepped: the file's spacing is not ours to rely on. The string
+# is a single-quoted sh literal, so no `'` in it. The Python inside sits in a
+# double-quoted argument, so escape any `"` and keep `$` and backticks out.
+CODEX_HOST='python3 -c "import json,os
+try:
+  a=json.load(open(os.path.expanduser(\"~/.codex/auth.json\")))
+  m=a.get(\"auth_mode\"); k=a.get(\"OPENAI_API_KEY\")
+except Exception: m=k=None
+print(\"api.openai.com\" if (m==\"apikey\" if m is not None else isinstance(k,str)) else \"chatgpt.com\")"'
+
 usage() {
   cat <<'USAGE'
 usage: ./cao <command>
@@ -51,18 +66,16 @@ wait_healthy() {
 # A probe fails the same way with no network as with no login, and Docker Desktop's
 # resolver does drop out for minutes at a time: `./cao status` then reported all three
 # logins gone while the credentials were intact. Ask the resolver before blaming the login.
-# $1 = harness, the rest = every host its probe may have to reach.
+# $1 = harness, $2 = the host its probe has to reach.
 probe_failed() {
-  harness="$1"; shift
   # A stopped container fails the lookup below too, and would be reported as a DNS outage.
   docker compose exec -T "$C" true >/dev/null 2>&1 \
     || { echo "the $C container is not running: run ./cao up, then retry" >&2; exit 1; }
-  for host; do
-    docker compose exec -T "$C" getent hosts "$host" >/dev/null 2>&1 && continue
-    echo "$harness was not reached: $host does not resolve inside the container, so the login was not checked. Retry in a minute; if it persists, restart Docker Desktop" >&2
-    exit 1
-  done
-  echo "$harness is not logged in: run ./cao login-$harness, then retry" >&2
+  if docker compose exec -T "$C" getent hosts "$2" >/dev/null 2>&1; then
+    echo "$1 is not logged in: run ./cao login-$1, then retry" >&2
+  else
+    echo "$1 was not reached: $2 does not resolve inside the container, so the login was not checked. Retry in a minute; if it persists, restart Docker Desktop" >&2
+  fi
   exit 1
 }
 
@@ -104,7 +117,7 @@ case "$cmd" in
     docker compose exec -T "$C" sh -c "$PROBE_CLAUDE" \
       || probe_failed claude api.anthropic.com
     docker compose exec -T "$C" sh -c "$PROBE_CODEX" \
-      || probe_failed codex chatgpt.com api.openai.com
+      || probe_failed codex "$(docker compose exec -T "$C" sh -c "$CODEX_HOST" 2>/dev/null)"
     # DeepSeek has no login to expire, but it has queued requests for minutes at a time,
     # and a review started then overruns every opencode step. The probe says why it failed.
     docker compose exec -T "$C" cao-deepseek-probe >/dev/null || exit 1
@@ -147,15 +160,9 @@ case "$cmd" in
       echo "tmux:   $(tmux -V)"
       # Same distinction as probe_failed above: a host that does not resolve means the
       # login was never checked.
-      why() {
-        for host; do
-          getent hosts "$host" >/dev/null 2>&1 && continue
-          echo "no network ($host does not resolve), login not checked"; return
-        done
-        echo "NOT logged in"
-      }
+      why() { getent hosts "$1" >/dev/null 2>&1 && echo "NOT logged in" || echo "no network ($1 does not resolve), login not checked"; }
       echo "claude: $('"$PROBE_CLAUDE"' && echo authenticated || why api.anthropic.com)"
-      echo "codex:  $('"$PROBE_CODEX"' && echo authenticated || why chatgpt.com api.openai.com)"
+      echo "codex:  $('"$PROBE_CODEX"' && echo authenticated || why "$('"$CODEX_HOST"')")"
       echo "gh:     $(gh auth status >/dev/null 2>&1 && echo authenticated || why api.github.com)"
       echo "opencode: $(cao-deepseek-probe 2>&1)"' ;;
   *) usage; [ -z "$cmd" ] && exit 0 || exit 1 ;;
