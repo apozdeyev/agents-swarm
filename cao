@@ -48,6 +48,19 @@ wait_healthy() {
   echo " timed out"; docker compose logs --tail 40 "$C"; return 1
 }
 
+# A probe fails the same way with no network as with no login, and Docker Desktop's
+# resolver does drop out for minutes at a time: `./cao status` then reported all three
+# logins gone while the credentials were intact. Ask the resolver before blaming the login.
+# $1 = harness, $2 = a host its probe has to reach.
+probe_failed() {
+  if docker compose exec -T "$C" getent hosts "$2" >/dev/null 2>&1; then
+    echo "$1 is not logged in: run ./cao login-$1, then retry" >&2
+  else
+    echo "$1 was not reached: $2 does not resolve inside the container, so the login was not checked. Retry in a minute; if it persists, restart Docker Desktop" >&2
+  fi
+  exit 1
+}
+
 cmd="${1:-}"; shift || true
 case "$cmd" in
   up)     docker compose up -d --build && wait_healthy ;;
@@ -84,9 +97,9 @@ case "$cmd" in
     # its steps `completed` with nothing written, so the run takes its full twenty
     # minutes to fail, and with Claude out there is no arbiter and no report at all.
     docker compose exec -T "$C" sh -c "$PROBE_CLAUDE" \
-      || { echo "claude is not logged in: run ./cao login-claude, then retry" >&2; exit 1; }
+      || probe_failed claude api.anthropic.com
     docker compose exec -T "$C" sh -c "$PROBE_CODEX" \
-      || { echo "codex is not logged in: run ./cao login-codex, then retry" >&2; exit 1; }
+      || probe_failed codex chatgpt.com
     # DeepSeek has no login to expire, but it has queued requests for minutes at a time,
     # and a review started then overruns every opencode step. The probe says why it failed.
     docker compose exec -T "$C" cao-deepseek-probe >/dev/null || exit 1
@@ -127,9 +140,12 @@ case "$cmd" in
     docker compose exec -T "$C" sh -c '
       echo "user:   $(id -un) (uid $(id -u))"
       echo "tmux:   $(tmux -V)"
-      echo "claude: $('"$PROBE_CLAUDE"' && echo authenticated || echo "NOT logged in")"
-      echo "codex:  $('"$PROBE_CODEX"' && echo authenticated || echo "NOT logged in")"
-      echo "gh:     $(gh auth status >/dev/null 2>&1 && echo authenticated || echo "NOT logged in")"
+      # Same distinction as probe_failed above: a host that does not resolve means the
+      # login was never checked.
+      why() { getent hosts "$1" >/dev/null 2>&1 && echo "NOT logged in" || echo "no network ($1 does not resolve), login not checked"; }
+      echo "claude: $('"$PROBE_CLAUDE"' && echo authenticated || why api.anthropic.com)"
+      echo "codex:  $('"$PROBE_CODEX"' && echo authenticated || why chatgpt.com)"
+      echo "gh:     $(gh auth status >/dev/null 2>&1 && echo authenticated || why github.com)"
       echo "opencode: $(cao-deepseek-probe 2>&1)"' ;;
   *) usage; [ -z "$cmd" ] && exit 0 || exit 1 ;;
 esac
