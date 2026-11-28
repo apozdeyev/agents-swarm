@@ -17,7 +17,9 @@ PROBE_CODEX='timeout 90 codex exec --ephemeral --skip-git-repo-check -s read-onl
 # Prints the one host Codex talks to, run inside the container: api.openai.com for an
 # API-key login, chatgpt.com for the ChatGPT login `./cao login-codex` makes. Resolving
 # both blamed the network for a dead login whenever a filter blocked the unused one.
-CODEX_HOST='grep -qs "\"auth_mode\": *\"apikey\"" "$HOME/.codex/auth.json" && echo api.openai.com || echo chatgpt.com'
+# The rule is the one Codex 0.157.1 was seen to apply: `auth_mode` decides when it is
+# there, and in a file from before that field a stored key wins, even over tokens.
+CODEX_HOST='f="$HOME/.codex/auth.json"; if grep -qs "\"auth_mode\"" "$f"; then grep -q "\"auth_mode\": *\"apikey\"" "$f"; else grep -qs "\"OPENAI_API_KEY\": *\"" "$f"; fi && echo api.openai.com || echo chatgpt.com'
 
 usage() {
   cat <<'USAGE'
