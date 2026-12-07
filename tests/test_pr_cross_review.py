@@ -781,6 +781,104 @@ class Arbitration(unittest.TestCase):
         self.assertEqual(calls, ["arbiter-d2", "arbiter-d2-retry-3"])
 
 
+OUT = "/home/cao/workspace/.cao-review/owner__name/pr-1/run-1/round2/codex-verdicts-ab12cd34ef.json"
+# The way the pane log holds them: the prompt echoed with its long path wrapped mid-word
+# and coloured, and Codex's refusal on a line of its own behind a run of colour codes.
+PROMPT_ECHO = ("\r\n\x1b[1m› \x1b[0mJudge the findings. Write to /home/cao/\r\n"
+               "  workspace/.cao-review/owner__name/pr-1/run-1/round2/codex-ver\r\n"
+               "  dicts-ab12cd34ef.json exactly.\r\n")
+WORKING = "\r\n\x1b[2m• Working (0s • esc to interrupt)\x1b[0m\r\n"
+REFUSAL = ("\r\n\x1b[39;49m\x1b[K\x1b[38;5;1;49m■ exceeded retry limit, last status: "
+           "429 Too Many Requests\x1b[39m\x1b[49m\x1b[0m\r\n› Ask Codex to do anything\r\n")
+
+
+class Throttled(unittest.TestCase):
+    """`_squash` / `_shows_429`: which pane is a Codex step stopped at a 429.
+
+    A miss sends the step back to waiting out its whole budget. A false hit is worse: the
+    prompt is pasted into a turn that is running and Codex runs it a second time. The
+    first version matched the bare text anywhere in the pane, so the Codex reviewer of the
+    very change that added it -- reading a diff with the constant in it -- counted as
+    throttled (PR#25 review, finding 1).
+    """
+
+    def test_squash_drops_colour_codes_and_wrapping(self):
+        self.assertEqual(MOD._squash("\x1b[38;2;1;2;3m/a/\x1b[0m\r\n  b.json "), "/a/b.json")
+
+    def test_a_refusal_after_the_prompt_is_throttled(self):
+        self.assertTrue(MOD._shows_429(PROMPT_ECHO + WORKING + REFUSAL, OUT))
+
+    def test_another_steps_terminal_is_not(self):
+        other = OUT.replace("ab12cd34ef", "0000000000")
+        self.assertFalse(MOD._shows_429(PROMPT_ECHO + WORKING + REFUSAL, other))
+
+    def test_a_pane_without_a_refusal_is_not(self):
+        self.assertFalse(MOD._shows_429(PROMPT_ECHO + WORKING, OUT))
+
+    def test_the_constant_quoted_from_source_is_not_a_refusal(self):
+        quoted = ('\r\n  └ 698: CODEX_429 = "exceeded retry limit, last status: 429"\r\n'
+                  "\r\n• The finding quotes ■ exceeded retry limit, last status: 429.\r\n")
+        self.assertFalse(MOD._shows_429(PROMPT_ECHO + WORKING + quoted + WORKING, OUT))
+        self.assertFalse(MOD._shows_429(PROMPT_ECHO + WORKING + quoted, OUT))
+
+    def test_a_turn_running_since_the_refusal_is_not_throttled(self):
+        self.assertFalse(MOD._shows_429(PROMPT_ECHO + WORKING + REFUSAL + WORKING, OUT))
+
+    def test_a_terminal_already_sent_its_prompt_again_is_not_throttled(self):
+        self.assertFalse(MOD._shows_429(PROMPT_ECHO + WORKING + REFUSAL + PROMPT_ECHO, OUT))
+
+    def test_a_refusal_before_the_steps_prompt_is_not_its_own(self):
+        self.assertFalse(MOD._shows_429(REFUSAL, OUT))
+
+
+class _Done:
+    """A `threading.Event` stand-in whose `wait` answers from a script, without waiting."""
+
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.waited = []
+
+    def wait(self, timeout):
+        self.waited.append(timeout)
+        return self.answers.pop(0)
+
+
+class Resend(unittest.TestCase):
+    """`_resend_on_429`: one prompt, to a terminal that is still stopped, or none.
+
+    Each of these is a way to paste a second task into a live turn, or to leave a
+    throttled step waiting, with every other test still green.
+    """
+
+    def _run(self, finds, waits):
+        finds, recorded, sent = list(finds), [], []
+        done = _Done(waits)
+        outcome = MOD._resend_on_429(lambda: finds.pop(0), recorded.append,
+                                     lambda terminal: sent.append(terminal) or "sent",
+                                     done, poll=5, pause=120)
+        return outcome, recorded, sent, done
+
+    def test_a_throttled_terminal_is_recorded_and_sent_its_prompt_once(self):
+        outcome, recorded, sent, done = self._run([None, "t1", "t1"], [False, False, False])
+        self.assertEqual((outcome, recorded, sent), ("sent", ["t1"], ["t1"]))
+        # Two polls, then the pause: the prompt does not go out the moment the 429 shows.
+        self.assertEqual(done.waited, [5, 5, 120])
+
+    def test_a_step_that_was_never_throttled_gets_nothing(self):
+        outcome, recorded, sent, _ = self._run([None, None], [False, False, True])
+        self.assertEqual((outcome, recorded, sent), (None, [], []))
+
+    def test_a_step_that_ends_during_the_pause_is_not_sent_to(self):
+        outcome, recorded, sent, _ = self._run(["t1"], [False, True])
+        self.assertEqual((recorded, sent), (["t1"], []))
+        self.assertIn("not sent", outcome)
+
+    def test_a_terminal_that_moved_on_during_the_pause_is_not_sent_to(self):
+        outcome, recorded, sent, _ = self._run(["t1", None], [False, False])
+        self.assertEqual((recorded, sent), (["t1"], []))
+        self.assertIn("not sent", outcome)
+
+
 class Wiring(unittest.TestCase):
     """The call sites the suite cannot import, read as source instead.
 
