@@ -857,15 +857,17 @@ class Resend(unittest.TestCase):
 
     def _run(self, finds, waits):
         finds, recorded, sent = list(finds), [], []
+        self.notes = []
         done = _Done(waits)
         outcome = MOD._resend_on_429(lambda: finds.pop(0), recorded.append,
                                      lambda terminal: sent.append(terminal) or "sent",
-                                     done, poll=5, pause=120)
+                                     done, self.notes.append, poll=5, pause=120)
         return outcome, recorded, sent, done
 
     def test_a_throttled_terminal_is_recorded_and_sent_its_prompt_once(self):
         outcome, recorded, sent, done = self._run([None, "t1", "t1"], [False, False, False])
         self.assertEqual((outcome, recorded, sent), ("sent", ["t1"], ["t1"]))
+        self.assertEqual(self.notes, [])
         # Two polls, then the pause: the prompt does not go out the moment the 429 shows.
         self.assertEqual(done.waited, [5, 5, 120])
 
@@ -881,6 +883,9 @@ class Resend(unittest.TestCase):
     def test_a_terminal_that_moved_on_during_the_pause_is_not_sent_to(self):
         outcome, recorded, sent, _ = self._run(["t1", None, None], [False, False, False, True])
         self.assertEqual((outcome, recorded, sent), (None, ["t1"], []))
+        # Said in the report, or it ends at the evidence like a watcher that died
+        # (PR#27 review, finding 1).
+        self.assertEqual(self.notes, ["terminal t1 moved on during the pause; watching on"])
 
     def test_a_terminal_that_moved_on_is_watched_on_and_sent_to_when_refused_again(self):
         # The turn it started by itself was refused too (PR#26 review, finding 1).
@@ -888,6 +893,17 @@ class Resend(unittest.TestCase):
                                                   [False, False, False, False])
         self.assertEqual((outcome, recorded, sent), ("sent", ["t1", "t1"], ["t1"]))
         self.assertEqual(done.waited, [5, 120, 5, 120])
+        self.assertEqual(len(self.notes), 1)
+
+    def test_a_second_refusal_is_added_to_the_report_not_written_over_the_first(self):
+        # PR#27 review, finding 2: opening the report with "w" left every test green.
+        with tempfile.TemporaryDirectory() as directory:
+            report = os.path.join(directory, "codex-429-r1-codex.log")
+            MOD._append_429_evidence(report, "t1", "first")
+            MOD._append_429_evidence(report, "t2", "second")
+            self.assertEqual(open(report).read(),
+                             "== terminal t1 stopped at a 429\nfirst\n"
+                             "== terminal t2 stopped at a 429\nsecond\n")
 
 
 class Wiring(unittest.TestCase):

@@ -720,7 +720,18 @@ def _shows_429(pane, needle):
             and _squash(_CODEX_WORKING) not in _squash(after))
 
 
-def _resend_on_429(find, record, send, done, poll=CODEX_429_POLL_S, pause=CODEX_429_PAUSE_S):
+def _append_429_evidence(report, terminal, evidence):
+    """Add what was saved about one stopped terminal to the step's 429 report.
+
+    Appended: a terminal can be found stopped more than once, and the second time must
+    not replace what was saved about the first.
+    """
+    with open(report, "a") as out:
+        out.write("== terminal %s stopped at a 429\n%s\n" % (terminal, evidence))
+
+
+def _resend_on_429(find, record, send, done, note, poll=CODEX_429_POLL_S,
+                   pause=CODEX_429_PAUSE_S):
     """Until `done` is set, watch for the step's terminal being throttled; resend once.
 
     `find()` returns the id of the throttled terminal or None, `record(terminal)` is
@@ -733,7 +744,9 @@ def _resend_on_429(find, record, send, done, poll=CODEX_429_POLL_S, pause=CODEX_
     it to have moved on by itself -- CAO presses Enter on a prompt it believes was dropped.
     One that has is not sent to, and is watched on: the turn it started can be refused
     like the first, and with nobody watching that is the stall this exists to end. So it
-    is the prompts that are limited to one, not the refusals seen.
+    is the prompts that are limited to one, not the refusals seen. `note(text)` is told
+    of each one skipped this way, or the report would end at the evidence and read the
+    same as a watcher that died.
     """
     while not done.wait(poll):
         terminal = find()
@@ -743,6 +756,7 @@ def _resend_on_429(find, record, send, done, poll=CODEX_429_POLL_S, pause=CODEX_
         if done.wait(pause):
             return "not sent: the step ended during the pause"
         if find() != terminal:
+            note("terminal %s moved on during the pause; watching on" % terminal)
             continue
         return send(terminal)
     return None
@@ -1068,11 +1082,11 @@ def _watch_codex_step(prompt, step_id, needle, done):
     report = os.path.join(ART, "codex-429-%s.log" % step_id)
 
     def record(terminal):
-        # Appended: a terminal can be found stopped more than once, and the second time
-        # must not replace what was saved about the first.
         _mark_retried(RETRIED, "%s-429" % step_id)
-        open(report, "a").write("== terminal %s stopped at a 429\n%s\n" % (
-            terminal, _codex_429_evidence(needle)))
+        _append_429_evidence(report, terminal, _codex_429_evidence(needle))
+
+    def note(text):
+        open(report, "a").write("%s\n" % text)
 
     def send(terminal):
         url = "%s/terminals/%s/input?%s" % (
@@ -1084,7 +1098,8 @@ def _watch_codex_step(prompt, step_id, needle, done):
             return "not sent: %s" % exc
         return "sent to terminal %s" % terminal
 
-    outcome = _resend_on_429(lambda: _throttled_terminal(since, needle), record, send, done)
+    outcome = _resend_on_429(lambda: _throttled_terminal(since, needle), record, send, done,
+                             note)
     if outcome:
         open(report, "a").write("\nprompt after %d s: %s\n" % (CODEX_429_PAUSE_S, outcome))
 
