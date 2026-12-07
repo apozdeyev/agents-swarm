@@ -1086,7 +1086,8 @@ def _watch_codex_step(prompt, step_id, needle, done):
         _append_429_evidence(report, terminal, _codex_429_evidence(needle))
 
     def note(text):
-        open(report, "a").write("%s\n" % text)
+        with open(report, "a") as out:
+            out.write("%s\n" % text)
 
     def send(terminal):
         url = "%s/terminals/%s/input?%s" % (
@@ -1101,7 +1102,12 @@ def _watch_codex_step(prompt, step_id, needle, done):
     outcome = _resend_on_429(lambda: _throttled_terminal(since, needle), record, send, done,
                              note)
     if outcome:
-        open(report, "a").write("\nprompt after %d s: %s\n" % (CODEX_429_PAUSE_S, outcome))
+        with open(report, "a") as out:
+            out.write("\nprompt after %d s: %s\n" % (CODEX_429_PAUSE_S, outcome))
+    elif os.path.exists(report):
+        # A report that stops at "watching on" reads the same as a watcher that died.
+        with open(report, "a") as out:
+            out.write("\nprompt: none sent; step ended\n")
 
 
 def _step_or_error(provider, agent, prompt, step_id, out=None):
