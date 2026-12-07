@@ -714,21 +714,26 @@ def _shows_429(pane, needle):
     if not refusals:
         return False
     before, after = pane[:refusals[-1].start()], pane[refusals[-1].end():]
+    # The indicator is squashed like the path: a TUI that steps over blank cells with a
+    # cursor move instead of writing spaces leaves the words run together in the log.
     return (_squash(needle) in _squash(before) and _squash(needle) not in _squash(after)
-            and _CODEX_WORKING not in after)
+            and _squash(_CODEX_WORKING) not in _squash(after))
 
 
 def _resend_on_429(find, record, send, done, poll=CODEX_429_POLL_S, pause=CODEX_429_PAUSE_S):
     """Until `done` is set, watch for the step's terminal being throttled; resend once.
 
     `find()` returns the id of the throttled terminal or None, `record(terminal)` is
-    called once when one is found, and `send(terminal)` delivers the prompt and returns
-    how that went. Returns None when nothing was throttled, and otherwise what became of
-    the resend. Injected for the reason `_twice` takes `run`: so that this can be tested
-    without a terminal.
+    called each time one is found, and `send(terminal)` delivers the prompt and returns
+    how that went. Returns None when no prompt was due by the time the step ended, and
+    otherwise what became of the resend. Injected for the reason `_twice` takes `run`: so
+    that this can be tested without a terminal.
 
     The terminal is looked at again after the pause, since two minutes is long enough for
     it to have moved on by itself -- CAO presses Enter on a prompt it believes was dropped.
+    One that has is not sent to, and is watched on: the turn it started can be refused
+    like the first, and with nobody watching that is the stall this exists to end. So it
+    is the prompts that are limited to one, not the refusals seen.
     """
     while not done.wait(poll):
         terminal = find()
@@ -738,7 +743,7 @@ def _resend_on_429(find, record, send, done, poll=CODEX_429_POLL_S, pause=CODEX_
         if done.wait(pause):
             return "not sent: the step ended during the pause"
         if find() != terminal:
-            return "not sent: terminal %s is no longer stopped at the refusal" % terminal
+            continue
         return send(terminal)
     return None
 
@@ -1063,8 +1068,11 @@ def _watch_codex_step(prompt, step_id, needle, done):
     report = os.path.join(ART, "codex-429-%s.log" % step_id)
 
     def record(terminal):
+        # Appended: a terminal can be found stopped more than once, and the second time
+        # must not replace what was saved about the first.
         _mark_retried(RETRIED, "%s-429" % step_id)
-        open(report, "w").write(_codex_429_evidence(needle))
+        open(report, "a").write("== terminal %s stopped at a 429\n%s\n" % (
+            terminal, _codex_429_evidence(needle)))
 
     def send(terminal):
         url = "%s/terminals/%s/input?%s" % (

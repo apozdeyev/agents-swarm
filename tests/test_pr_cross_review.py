@@ -824,6 +824,11 @@ class Throttled(unittest.TestCase):
     def test_a_turn_running_since_the_refusal_is_not_throttled(self):
         self.assertFalse(MOD._shows_429(PROMPT_ECHO + WORKING + REFUSAL + WORKING, OUT))
 
+    def test_a_working_indicator_drawn_with_cursor_moves_still_counts(self):
+        # Blank cells stepped over instead of written: the words reach the log run together.
+        jumped = "\r\n\u2022 Working (3s \u2022 esc\x1b[1Cto\x1b[1Cinterrupt)\r\n"
+        self.assertFalse(MOD._shows_429(PROMPT_ECHO + WORKING + REFUSAL + jumped, OUT))
+
     def test_a_terminal_already_sent_its_prompt_again_is_not_throttled(self):
         self.assertFalse(MOD._shows_429(PROMPT_ECHO + WORKING + REFUSAL + PROMPT_ECHO, OUT))
 
@@ -874,9 +879,15 @@ class Resend(unittest.TestCase):
         self.assertIn("not sent", outcome)
 
     def test_a_terminal_that_moved_on_during_the_pause_is_not_sent_to(self):
-        outcome, recorded, sent, _ = self._run(["t1", None], [False, False])
-        self.assertEqual((recorded, sent), (["t1"], []))
-        self.assertIn("not sent", outcome)
+        outcome, recorded, sent, _ = self._run(["t1", None, None], [False, False, False, True])
+        self.assertEqual((outcome, recorded, sent), (None, ["t1"], []))
+
+    def test_a_terminal_that_moved_on_is_watched_on_and_sent_to_when_refused_again(self):
+        # The turn it started by itself was refused too (PR#26 review, finding 1).
+        outcome, recorded, sent, done = self._run(["t1", None, "t1", "t1"],
+                                                  [False, False, False, False])
+        self.assertEqual((outcome, recorded, sent), ("sent", ["t1", "t1"], ["t1"]))
+        self.assertEqual(done.waited, [5, 120, 5, 120])
 
 
 class Wiring(unittest.TestCase):
