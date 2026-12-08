@@ -17,14 +17,19 @@ from the inputs and the run id -- both stable across a resume -- and nothing her
 the clock or an RNG.
 """
 import fcntl
+import glob
 import hashlib
 import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
+import threading
 import time
+import urllib.parse
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 from cao_workflow import ShimError, ShimHTTPError, emit_output, get_inputs, step
@@ -670,6 +675,30 @@ def _backoff_for(provider):
     return _api_backoff if provider == "claude_code" else None
 
 
+# Codex gives up on a throttled request at once and stays at its prompt: on Thrakatul#60
+# the round-2 turn was refused 56 ms after it was sent, with this line and nothing else.
+# CAO matches no error in it and never saw the turn working, so the step neither fails
+# nor ends -- it sat out its whole 900 s budget, and _twice does not retry a timeout. The
+# throttle is short (the same account answered ten minutes later, at 17% of its weekly
+# limit), so the prompt is sent again to the same terminal after a pause, while the step
+# is still waiting on it. The pause is a guess: nothing Codex recorded says how long.
+CODEX_429 = "exceeded retry limit, last status: 429"
+CODEX_429_PAUSE_S = 120
+CODEX_429_POLL_S = 5
+_ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def _squash(text):
+    """`text` without colour codes and whitespace: the TUI wraps a long path mid-word."""
+    return re.sub(r"\s+", "", _ANSI.sub("", text))
+
+
+def _shows_429(pane, needle):
+    """Whether a terminal's log is the step that was given `needle` and was throttled."""
+    pane = _squash(pane)
+    return _squash(needle) in pane and _squash(CODEX_429) in pane
+
+
 # Everything above this line is pure: no network, no filesystem, and no clock READ --
 # `_api_backoff` sleeps, which costs time without telling anything apart, so a resume
 # still takes the same path through this half. Everything
@@ -918,12 +947,110 @@ R1_PROMPT = (
 )
 
 
-def _step_or_error(provider, agent, prompt, step_id):
+TERMINAL_LOGS = os.path.join(os.environ.get("CAO_HOME_DIR", os.path.expanduser("~/.cao")),
+                             "logs", "terminal")
+CODEX_HOME = os.path.expanduser("~/.codex")
+
+
+def _throttled_terminal(since, needle):
+    """Id of the terminal written to since `since` whose log `_shows_429`, or None."""
+    for path in glob.glob(os.path.join(TERMINAL_LOGS, "*.log")):
+        if os.path.getmtime(path) < since:
+            continue
+        if _shows_429(open(path, errors="replace").read(), needle):
+            return os.path.basename(path)[:-len(".log")]
+    return None
+
+
+def _codex_429_evidence(needle):
+    """Everything Codex itself recorded around the refusal, as text.
+
+    The 429 arrives as a message on a websocket that is already open, so it has no HTTP
+    response and no headers of its own; what there is are the rows Codex's process logged
+    in the seconds around it (these do carry the headers of its plain HTTP calls) and the
+    account's last rate-limit snapshot. Kept whole because nobody knows yet which field,
+    if any, says how long to wait. Codex's log schema is its own and unversioned here, so
+    a failure to read it is written down instead of raised: the retry does not depend on it.
+    """
+    out = []
+    try:
+        dbs = sorted(glob.glob(os.path.join(CODEX_HOME, "logs_*.sqlite")))
+        db = sqlite3.connect("file:%s?mode=ro" % dbs[-1], uri=True)
+        thread, process = db.execute(
+            "select thread_id, process_uuid from logs where thread_id is not null "
+            "and feedback_log_body like ? order by id desc limit 1",
+            ("%" + needle + "%",)).fetchone()
+        (at,) = db.execute(
+            "select ts from logs where thread_id = ? and feedback_log_body like ? "
+            "order by id desc limit 1", (thread, "%" + CODEX_429 + "%")).fetchone()
+        out.append("thread %s, process %s, refused at %s UTC\n" % (
+            thread, process, time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(at))))
+        for ts, nanos, level, target, body in db.execute(
+                "select ts, ts_nanos, level, target, feedback_log_body from logs "
+                "where process_uuid = ? and ts between ? and ? order by id",
+                (process, at - 10, at + 5)):
+            out.append("%s.%03d %s %s | %s\n" % (
+                time.strftime("%H:%M:%S", time.gmtime(ts)), nanos // 10 ** 6, level, target,
+                body))
+    except Exception as exc:  # see the docstring
+        out.append("codex log not read: %r\n" % (exc,))
+    try:
+        sessions = sorted(glob.glob(os.path.join(CODEX_HOME, "sessions", "*", "*", "*", "*.jsonl")),
+                          key=os.path.getmtime, reverse=True)
+        for path in sessions[:50]:
+            found = re.findall(r'"rate_limits":\{.*?"rate_limit_reached_type":[^}]*\}',
+                               open(path, errors="replace").read())
+            if found:
+                out.append("\nlast rate-limit snapshot (%s):\n%s\n" % (
+                    os.path.basename(path), found[-1]))
+                break
+    except Exception as exc:
+        out.append("codex sessions not read: %r\n" % (exc,))
+    return "".join(out)
+
+
+def _resend_on_429(prompt, step_id, needle, done):
+    """Until `done` is set, watch for the step's terminal being throttled; resend once.
+
+    Runs beside the step, not instead of it: no step id is added and nothing the script
+    does next depends on what this saw, so a resume replays the same calls either way.
+    """
+    since = time.time()
+    while not done.wait(CODEX_429_POLL_S):
+        terminal = _throttled_terminal(since, needle)
+        if not terminal:
+            continue
+        _mark_retried(RETRIED, "%s-429" % step_id)
+        report = os.path.join(ART, "codex-429-%s.log" % step_id)
+        open(report, "w").write(_codex_429_evidence(needle))
+        if done.wait(CODEX_429_PAUSE_S):
+            return
+        url = "%s/terminals/%s/input?%s" % (
+            os.environ["CAO_API_BASE_URL"], terminal,
+            urllib.parse.urlencode({"message": prompt}))
+        try:
+            urllib.request.urlopen(urllib.request.Request(url, method="POST"), timeout=60).read()
+            sent = "sent"
+        except OSError as exc:
+            sent = "not sent: %s" % exc
+        open(report, "a").write("\nprompt after %d s to terminal %s: %s\n" % (
+            CODEX_429_PAUSE_S, terminal, sent))
+        return
+
+
+def _step_or_error(provider, agent, prompt, step_id, out=None):
     """Run one agent step. Returns None when it ran, the error text when it did not.
 
     One place for the 409 rule, because every caller now has two chances to hit it: a
     halt or a replay divergence is a human's decision, never this script's.
+
+    `out` is the file the prompt tells the step to write. A Codex step given one is
+    watched for a 429 (see CODEX_429): the path is what tells its terminal from the others.
     """
+    done = threading.Event()
+    if provider == "codex" and out:
+        threading.Thread(target=_resend_on_429, args=(prompt, step_id, out, done),
+                         daemon=True).start()
     try:
         step(provider, agent, prompt, recovery="idempotent", step_id=step_id,
              timeout=TIMEOUT, working_directory=REPO, allowed_tools=WRITE_TOOLS)
@@ -933,6 +1060,8 @@ def _step_or_error(provider, agent, prompt, step_id):
         return str(exc)
     except ShimError as exc:
         return str(exc)
+    finally:
+        done.set()
     return None
 
 
@@ -945,7 +1074,7 @@ def _review(spec):
     # written nothing, yet still coming back completed. So the difference between
     # "reviewed, found nothing" and "never delivered" is read off the disk, not the state,
     # and the second is worth one more attempt.
-    found, err = _twice(lambda step_id: _step_or_error(provider, agent, prompt, step_id),
+    found, err = _twice(lambda step_id: _step_or_error(provider, agent, prompt, step_id, out),
                         lambda: _load_round1(out, key),
                         "r1-%s" % key, GENERATION,
                         lambda step_id: _mark_retried(RETRIED, step_id),
@@ -1121,7 +1250,8 @@ def _validate(spec):
     # third of the jury never voted. `or None` is what tells _twice that: no verdicts at
     # all is nothing arrived, while SOME verdicts is a delivery, reported partial below
     # rather than re-run, since re-running re-judges what the judge already answered.
-    ruled, err = _twice(lambda step_id: _step_or_error(provider, agent, prompt, step_id),
+    ruled, err = _twice(lambda step_id: _step_or_error(provider, agent, prompt, step_id,
+                                                       outfile),
                         lambda: _ruled() or None,
                         jury_step, GENERATION,
                         lambda step_id: _mark_retried(RETRIED, step_id),
