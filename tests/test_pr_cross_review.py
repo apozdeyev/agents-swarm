@@ -953,6 +953,24 @@ class Wiring(unittest.TestCase):
                     return node
         return None
 
+    def test_a_429_report_is_ended_only_by_the_watcher_that_wrote_to_it(self):
+        # PR#30 review: passing `os.path.exists(report)` here again, or never setting the
+        # flag, left the suite green and a resume closing an earlier execution's report.
+        calls = self._calls_to("_429_report_ending")
+        self.assertEqual(len(calls), 1)
+        flag = calls[0].args[1]
+        self.assertIsInstance(flag, ast.Call)
+        self.assertEqual(getattr(flag.func, "id", None), "bool")
+        self.assertEqual(getattr(flag.args[0], "id", None), "wrote")
+        watch = next(n for n in ast.walk(self.tree)
+                     if isinstance(n, ast.FunctionDef) and n.name == "_watch_codex_step")
+        record = next(n for n in ast.walk(watch)
+                      if isinstance(n, ast.FunctionDef) and n.name == "record")
+        self.assertTrue(any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "append" and getattr(n.func.value, "id", None) == "wrote"
+            for n in ast.walk(record)))
+
     def test_no_step_is_given_a_step_id_that_cannot_move(self):
         """A literal is the regression: same id, changed input, DIVERGED or a stale replay."""
         calls = self._calls_to("step")
