@@ -686,6 +686,12 @@ CODEX_429 = "exceeded retry limit, last status: 429"
 CODEX_429_PAUSE_S = 120
 CODEX_429_POLL_S = 5
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+# The line as Codex draws it: its own error mark at the start of a line. The bare text is
+# not enough -- it is in this file, so a Codex step reviewing this repository prints it
+# whenever it reads the diff, and a judge prints it with every finding that quotes it.
+_CODEX_429_LINE = re.compile(r"^■ " + re.escape(CODEX_429), re.M)
+# What Codex shows for as long as a turn is running.
+_CODEX_WORKING = "esc to interrupt"
 
 
 def _squash(text):
@@ -694,9 +700,82 @@ def _squash(text):
 
 
 def _shows_429(pane, needle):
-    """Whether a terminal's log is the step that was given `needle` and was throttled."""
-    pane = _squash(pane)
-    return _squash(needle) in pane and _squash(CODEX_429) in pane
+    """Whether a terminal's log is the step given `needle`, throttled and still stopped.
+
+    Three things, because a prompt pasted into a turn that is running is queued and run
+    as a second one, which can overwrite the step's file after it was read: the refusal
+    is Codex's own line and not text it is showing; the step's prompt, which names
+    `needle`, came before it; and nothing after it says a turn has started since --
+    neither the working indicator nor the prompt again, which is also what keeps a
+    terminal that was already sent its prompt from being sent it twice.
+    """
+    pane = _ANSI.sub("", pane).replace("\r", "\n")
+    refusals = list(_CODEX_429_LINE.finditer(pane))
+    if not refusals:
+        return False
+    before, after = pane[:refusals[-1].start()], pane[refusals[-1].end():]
+    # The indicator is squashed like the path: a TUI that steps over blank cells with a
+    # cursor move instead of writing spaces leaves the words run together in the log.
+    return (_squash(needle) in _squash(before) and _squash(needle) not in _squash(after)
+            and _squash(_CODEX_WORKING) not in _squash(after))
+
+
+def _append_429_evidence(report, terminal, evidence):
+    """Add what was saved about one stopped terminal to the step's 429 report.
+
+    Appended: a terminal can be found stopped more than once, and the second time must
+    not replace what was saved about the first.
+    """
+    with open(report, "a") as out:
+        out.write("== terminal %s stopped at a 429\n%s\n" % (terminal, evidence))
+
+
+def _429_report_ending(outcome, wrote):
+    """The last line of the step's 429 report, or None when it gets none.
+
+    `outcome` is what `_resend_on_429` returned and `wrote` whether THIS watcher put
+    anything in the report. Not whether the file exists: a resume finds the report an
+    earlier execution left, and closing that one would contradict a prompt it says was
+    sent, or hide a watcher that died before closing it. A report with no ending is how
+    a dead watcher shows.
+    """
+    if outcome:
+        return "\nprompt after %d s: %s\n" % (CODEX_429_PAUSE_S, outcome)
+    if wrote:
+        return "\nprompt: none sent; step ended\n"
+    return None
+
+
+def _resend_on_429(find, record, send, done, note, poll=CODEX_429_POLL_S,
+                   pause=CODEX_429_PAUSE_S):
+    """Until `done` is set, watch for the step's terminal being throttled; resend once.
+
+    `find()` returns the id of the throttled terminal or None, `record(terminal)` is
+    called each time one is found, and `send(terminal)` delivers the prompt and returns
+    how that went. Returns None when no prompt was due by the time the step ended, and
+    otherwise what became of the resend. Injected for the reason `_twice` takes `run`: so
+    that this can be tested without a terminal.
+
+    The terminal is looked at again after the pause, since two minutes is long enough for
+    it to have moved on by itself -- CAO presses Enter on a prompt it believes was dropped.
+    One that has is not sent to, and is watched on: the turn it started can be refused
+    like the first, and with nobody watching that is the stall this exists to end. So it
+    is the prompts that are limited to one, not the refusals seen. `note(text)` is told
+    of each one skipped this way, or the report would end at the evidence and read the
+    same as a watcher that died.
+    """
+    while not done.wait(poll):
+        terminal = find()
+        if not terminal:
+            continue
+        record(terminal)
+        if done.wait(pause):
+            return "not sent: the step ended during the pause"
+        if find() != terminal:
+            note("terminal %s moved on during the pause; watching on" % terminal)
+            continue
+        return send(terminal)
+    return None
 
 
 # Everything above this line is pure: no network, no filesystem, and no clock READ --
@@ -1009,33 +1088,41 @@ def _codex_429_evidence(needle):
     return "".join(out)
 
 
-def _resend_on_429(prompt, step_id, needle, done):
-    """Until `done` is set, watch for the step's terminal being throttled; resend once.
+def _watch_codex_step(prompt, step_id, needle, done):
+    """`_resend_on_429` over the real terminal logs, Codex's own log and CAO's API.
 
     Runs beside the step, not instead of it: no step id is added and nothing the script
     does next depends on what this saw, so a resume replays the same calls either way.
     """
     since = time.time()
-    while not done.wait(CODEX_429_POLL_S):
-        terminal = _throttled_terminal(since, needle)
-        if not terminal:
-            continue
+    report = os.path.join(ART, "codex-429-%s.log" % step_id)
+    wrote = []
+
+    def record(terminal):
+        wrote.append(terminal)
         _mark_retried(RETRIED, "%s-429" % step_id)
-        report = os.path.join(ART, "codex-429-%s.log" % step_id)
-        open(report, "w").write(_codex_429_evidence(needle))
-        if done.wait(CODEX_429_PAUSE_S):
-            return
+        _append_429_evidence(report, terminal, _codex_429_evidence(needle))
+
+    def note(text):
+        with open(report, "a") as out:
+            out.write("%s\n" % text)
+
+    def send(terminal):
         url = "%s/terminals/%s/input?%s" % (
             os.environ["CAO_API_BASE_URL"], terminal,
             urllib.parse.urlencode({"message": prompt}))
         try:
             urllib.request.urlopen(urllib.request.Request(url, method="POST"), timeout=60).read()
-            sent = "sent"
         except OSError as exc:
-            sent = "not sent: %s" % exc
-        open(report, "a").write("\nprompt after %d s to terminal %s: %s\n" % (
-            CODEX_429_PAUSE_S, terminal, sent))
-        return
+            return "not sent: %s" % exc
+        return "sent to terminal %s" % terminal
+
+    outcome = _resend_on_429(lambda: _throttled_terminal(since, needle), record, send, done,
+                             note)
+    ending = _429_report_ending(outcome, bool(wrote))
+    if ending:
+        with open(report, "a") as out:
+            out.write(ending)
 
 
 def _step_or_error(provider, agent, prompt, step_id, out=None):
@@ -1049,7 +1136,7 @@ def _step_or_error(provider, agent, prompt, step_id, out=None):
     """
     done = threading.Event()
     if provider == "codex" and out:
-        threading.Thread(target=_resend_on_429, args=(prompt, step_id, out, done),
+        threading.Thread(target=_watch_codex_step, args=(prompt, step_id, out, done),
                          daemon=True).start()
     try:
         step(provider, agent, prompt, recovery="idempotent", step_id=step_id,

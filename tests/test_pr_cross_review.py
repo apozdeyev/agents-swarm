@@ -781,6 +781,145 @@ class Arbitration(unittest.TestCase):
         self.assertEqual(calls, ["arbiter-d2", "arbiter-d2-retry-3"])
 
 
+OUT = "/home/cao/workspace/.cao-review/owner__name/pr-1/run-1/round2/codex-verdicts-ab12cd34ef.json"
+# The way the pane log holds them: the prompt echoed with its long path wrapped mid-word
+# and coloured, and Codex's refusal on a line of its own behind a run of colour codes.
+PROMPT_ECHO = ("\r\n\x1b[1m› \x1b[0mJudge the findings. Write to /home/cao/\r\n"
+               "  workspace/.cao-review/owner__name/pr-1/run-1/round2/codex-ver\r\n"
+               "  dicts-ab12cd34ef.json exactly.\r\n")
+WORKING = "\r\n\x1b[2m• Working (0s • esc to interrupt)\x1b[0m\r\n"
+REFUSAL = ("\r\n\x1b[39;49m\x1b[K\x1b[38;5;1;49m■ exceeded retry limit, last status: "
+           "429 Too Many Requests\x1b[39m\x1b[49m\x1b[0m\r\n› Ask Codex to do anything\r\n")
+
+
+class Throttled(unittest.TestCase):
+    """`_squash` / `_shows_429`: which pane is a Codex step stopped at a 429.
+
+    A miss sends the step back to waiting out its whole budget. A false hit is worse: the
+    prompt is pasted into a turn that is running and Codex runs it a second time. The
+    first version matched the bare text anywhere in the pane, so the Codex reviewer of the
+    very change that added it -- reading a diff with the constant in it -- counted as
+    throttled (PR#25 review, finding 1).
+    """
+
+    def test_squash_drops_colour_codes_and_wrapping(self):
+        self.assertEqual(MOD._squash("\x1b[38;2;1;2;3m/a/\x1b[0m\r\n  b.json "), "/a/b.json")
+
+    def test_a_refusal_after_the_prompt_is_throttled(self):
+        self.assertTrue(MOD._shows_429(PROMPT_ECHO + WORKING + REFUSAL, OUT))
+
+    def test_another_steps_terminal_is_not(self):
+        other = OUT.replace("ab12cd34ef", "0000000000")
+        self.assertFalse(MOD._shows_429(PROMPT_ECHO + WORKING + REFUSAL, other))
+
+    def test_a_pane_without_a_refusal_is_not(self):
+        self.assertFalse(MOD._shows_429(PROMPT_ECHO + WORKING, OUT))
+
+    def test_the_constant_quoted_from_source_is_not_a_refusal(self):
+        quoted = ('\r\n  └ 698: CODEX_429 = "exceeded retry limit, last status: 429"\r\n'
+                  "\r\n• The finding quotes ■ exceeded retry limit, last status: 429.\r\n")
+        self.assertFalse(MOD._shows_429(PROMPT_ECHO + WORKING + quoted + WORKING, OUT))
+        self.assertFalse(MOD._shows_429(PROMPT_ECHO + WORKING + quoted, OUT))
+
+    def test_a_turn_running_since_the_refusal_is_not_throttled(self):
+        self.assertFalse(MOD._shows_429(PROMPT_ECHO + WORKING + REFUSAL + WORKING, OUT))
+
+    def test_a_working_indicator_drawn_with_cursor_moves_still_counts(self):
+        # Blank cells stepped over instead of written: the words reach the log run together.
+        jumped = "\r\n\u2022 Working (3s \u2022 esc\x1b[1Cto\x1b[1Cinterrupt)\r\n"
+        self.assertFalse(MOD._shows_429(PROMPT_ECHO + WORKING + REFUSAL + jumped, OUT))
+
+    def test_a_terminal_already_sent_its_prompt_again_is_not_throttled(self):
+        self.assertFalse(MOD._shows_429(PROMPT_ECHO + WORKING + REFUSAL + PROMPT_ECHO, OUT))
+
+    def test_a_refusal_before_the_steps_prompt_is_not_its_own(self):
+        self.assertFalse(MOD._shows_429(REFUSAL, OUT))
+
+
+class _Done:
+    """A `threading.Event` stand-in whose `wait` answers from a script, without waiting."""
+
+    def __init__(self, answers):
+        self.answers = list(answers)
+        self.waited = []
+
+    def wait(self, timeout):
+        self.waited.append(timeout)
+        return self.answers.pop(0)
+
+
+class Resend(unittest.TestCase):
+    """`_resend_on_429`: one prompt, to a terminal that is still stopped, or none.
+
+    Each of these is a way to paste a second task into a live turn, or to leave a
+    throttled step waiting, with every other test still green.
+    """
+
+    def _run(self, finds, waits):
+        finds, recorded, sent = list(finds), [], []
+        self.notes = []
+        done = _Done(waits)
+        outcome = MOD._resend_on_429(lambda: finds.pop(0), recorded.append,
+                                     lambda terminal: sent.append(terminal) or "sent",
+                                     done, self.notes.append, poll=5, pause=120)
+        return outcome, recorded, sent, done
+
+    def test_a_throttled_terminal_is_recorded_and_sent_its_prompt_once(self):
+        outcome, recorded, sent, done = self._run([None, "t1", "t1"], [False, False, False])
+        self.assertEqual((outcome, recorded, sent), ("sent", ["t1"], ["t1"]))
+        self.assertEqual(self.notes, [])
+        # Two polls, then the pause: the prompt does not go out the moment the 429 shows.
+        self.assertEqual(done.waited, [5, 5, 120])
+
+    def test_a_step_that_was_never_throttled_gets_nothing(self):
+        outcome, recorded, sent, _ = self._run([None, None], [False, False, True])
+        self.assertEqual((outcome, recorded, sent), (None, [], []))
+
+    def test_a_step_that_ends_during_the_pause_is_not_sent_to(self):
+        outcome, recorded, sent, _ = self._run(["t1"], [False, True])
+        self.assertEqual((recorded, sent), (["t1"], []))
+        self.assertIn("not sent", outcome)
+
+    def test_a_terminal_that_moved_on_during_the_pause_is_not_sent_to(self):
+        outcome, recorded, sent, _ = self._run(["t1", None, None], [False, False, False, True])
+        self.assertEqual((outcome, recorded, sent), (None, ["t1"], []))
+        # Said in the report, or it ends at the evidence like a watcher that died
+        # (PR#27 review, finding 1).
+        self.assertEqual(self.notes, ["terminal t1 moved on during the pause; watching on"])
+
+    def test_a_terminal_that_moved_on_is_watched_on_and_sent_to_when_refused_again(self):
+        # The turn it started by itself was refused too (PR#26 review, finding 1).
+        outcome, recorded, sent, done = self._run(["t1", None, "t1", "t1"],
+                                                  [False, False, False, False])
+        self.assertEqual((outcome, recorded, sent), ("sent", ["t1", "t1"], ["t1"]))
+        self.assertEqual(done.waited, [5, 120, 5, 120])
+        self.assertEqual(len(self.notes), 1)
+
+    def test_a_second_refusal_is_added_to_the_report_not_written_over_the_first(self):
+        # PR#27 review, finding 2: opening the report with "w" left every test green.
+        with tempfile.TemporaryDirectory() as directory:
+            report = os.path.join(directory, "codex-429-r1-codex.log")
+            MOD._append_429_evidence(report, "t1", "first")
+            MOD._append_429_evidence(report, "t2", "second")
+            self.assertEqual(open(report).read(),
+                             "== terminal t1 stopped at a 429\nfirst\n"
+                             "== terminal t2 stopped at a 429\nsecond\n")
+
+    def test_a_report_ends_with_what_became_of_the_prompt(self):
+        self.assertEqual(MOD._429_report_ending("sent to terminal t1", True),
+                         "\nprompt after 120 s: sent to terminal t1\n")
+
+    def test_a_report_of_a_terminal_that_moved_on_ends_by_saying_nothing_was_sent(self):
+        # Or it stops at "watching on", like a watcher that died (PR#28 review).
+        self.assertEqual(MOD._429_report_ending(None, True),
+                         "\nprompt: none sent; step ended\n")
+
+    def test_a_watcher_that_wrote_nothing_ends_no_report(self):
+        # Neither a step that was never throttled, which gets no report at all, nor a
+        # resume, which finds the report of an earlier execution (PR#29 review, finding 1).
+        self.assertIsNone(MOD._429_report_ending(None, False))
+
+
 class Wiring(unittest.TestCase):
     """The call sites the suite cannot import, read as source instead.
 
@@ -813,6 +952,24 @@ class Wiring(unittest.TestCase):
                 if any(isinstance(n, ast.Name) and n.id == name for n in names):
                     return node
         return None
+
+    def test_a_429_report_is_ended_only_by_the_watcher_that_wrote_to_it(self):
+        # PR#30 review: passing `os.path.exists(report)` here again, or never setting the
+        # flag, left the suite green and a resume closing an earlier execution's report.
+        calls = self._calls_to("_429_report_ending")
+        self.assertEqual(len(calls), 1)
+        flag = calls[0].args[1]
+        self.assertIsInstance(flag, ast.Call)
+        self.assertEqual(getattr(flag.func, "id", None), "bool")
+        self.assertEqual(getattr(flag.args[0], "id", None), "wrote")
+        watch = next(n for n in ast.walk(self.tree)
+                     if isinstance(n, ast.FunctionDef) and n.name == "_watch_codex_step")
+        record = next(n for n in ast.walk(watch)
+                      if isinstance(n, ast.FunctionDef) and n.name == "record")
+        self.assertTrue(any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+            and n.func.attr == "append" and getattr(n.func.value, "id", None) == "wrote"
+            for n in ast.walk(record)))
 
     def test_no_step_is_given_a_step_id_that_cannot_move(self):
         """A literal is the regression: same id, changed input, DIVERGED or a stale replay."""
