@@ -905,6 +905,20 @@ class Resend(unittest.TestCase):
                              "== terminal t1 stopped at a 429\nfirst\n"
                              "== terminal t2 stopped at a 429\nsecond\n")
 
+    def test_a_report_ends_with_what_became_of_the_prompt(self):
+        self.assertEqual(MOD._429_report_ending("sent to terminal t1", True),
+                         "\nprompt after 120 s: sent to terminal t1\n")
+
+    def test_a_report_of_a_terminal_that_moved_on_ends_by_saying_nothing_was_sent(self):
+        # Or it stops at "watching on", like a watcher that died (PR#28 review).
+        self.assertEqual(MOD._429_report_ending(None, True),
+                         "\nprompt: none sent; step ended\n")
+
+    def test_a_watcher_that_wrote_nothing_ends_no_report(self):
+        # Neither a step that was never throttled, which gets no report at all, nor a
+        # resume, which finds the report of an earlier execution (PR#29 review, finding 1).
+        self.assertIsNone(MOD._429_report_ending(None, False))
+
 
 class Wiring(unittest.TestCase):
     """The call sites the suite cannot import, read as source instead.

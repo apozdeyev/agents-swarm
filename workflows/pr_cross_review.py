@@ -730,6 +730,22 @@ def _append_429_evidence(report, terminal, evidence):
         out.write("== terminal %s stopped at a 429\n%s\n" % (terminal, evidence))
 
 
+def _429_report_ending(outcome, wrote):
+    """The last line of the step's 429 report, or None when it gets none.
+
+    `outcome` is what `_resend_on_429` returned and `wrote` whether THIS watcher put
+    anything in the report. Not whether the file exists: a resume finds the report an
+    earlier execution left, and closing that one would contradict a prompt it says was
+    sent, or hide a watcher that died before closing it. A report with no ending is how
+    a dead watcher shows.
+    """
+    if outcome:
+        return "\nprompt after %d s: %s\n" % (CODEX_429_PAUSE_S, outcome)
+    if wrote:
+        return "\nprompt: none sent; step ended\n"
+    return None
+
+
 def _resend_on_429(find, record, send, done, note, poll=CODEX_429_POLL_S,
                    pause=CODEX_429_PAUSE_S):
     """Until `done` is set, watch for the step's terminal being throttled; resend once.
@@ -1080,8 +1096,10 @@ def _watch_codex_step(prompt, step_id, needle, done):
     """
     since = time.time()
     report = os.path.join(ART, "codex-429-%s.log" % step_id)
+    wrote = []
 
     def record(terminal):
+        wrote.append(terminal)
         _mark_retried(RETRIED, "%s-429" % step_id)
         _append_429_evidence(report, terminal, _codex_429_evidence(needle))
 
@@ -1101,13 +1119,10 @@ def _watch_codex_step(prompt, step_id, needle, done):
 
     outcome = _resend_on_429(lambda: _throttled_terminal(since, needle), record, send, done,
                              note)
-    if outcome:
+    ending = _429_report_ending(outcome, bool(wrote))
+    if ending:
         with open(report, "a") as out:
-            out.write("\nprompt after %d s: %s\n" % (CODEX_429_PAUSE_S, outcome))
-    elif os.path.exists(report):
-        # A report that stops at "watching on" reads the same as a watcher that died.
-        with open(report, "a") as out:
-            out.write("\nprompt: none sent; step ended\n")
+            out.write(ending)
 
 
 def _step_or_error(provider, agent, prompt, step_id, out=None):
