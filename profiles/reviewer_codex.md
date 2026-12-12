@@ -3,7 +3,7 @@ name: reviewer_codex
 provider: codex
 # Pinned for the same reason the Claude one is: left unset it follows whatever the
 # pinned CLI defaults to, and a CLI bump could move it silently. Becomes --model.
-model: gpt-6-astra
+model: gpt-6.3-astra
 description: Code Reviewer Agent in a multi-agent system (Codex harness)
 role: reviewer  # @builtin, fs_read, fs_list, @cao-mcp-server. For fine-grained control, see docs/tool-restrictions.md
 # None of CAO's installed skills are about code review -- they are its own
@@ -12,7 +12,7 @@ role: reviewer  # @builtin, fs_read, fs_list, @cao-mcp-server. For fine-grained 
 skills: []
 # Codex reviewed a 1228-line diff in 65 seconds and reported nothing, while the other
 # two harnesses spent seven minutes each on the same diff and found four defects apiece.
-# It is already on gpt-6-astra, the strongest model it offers, so the shortfall is
+# It is already on gpt-6.3-astra, the strongest model it offers, so the shortfall is
 # effort, not capability -- and effort is the one knob that was never set. codexConfig
 # becomes `-c <key>=<value>` at launch, so this needs no global ~/.codex/config.toml.
 # Accepted values are low, medium, high and xhigh; a wrong one is rejected outright.
