@@ -61,6 +61,25 @@ old, new = "TUI_PROGRESS_PATTERN = r\"•[", "TUI_PROGRESS_PATTERN = r\"[•◦]
 assert s.count(old) == 1, "codex.py no longer has the unpatched pattern: re-check whether this step is still needed"; \
 open(p, "w", encoding="utf-8").write(s.replace(old, new))'
 
+# codex-cli 0.177 draws a taller footer than the one CAO knows: the composer sits
+# between two "─" rules, and under it come a status line ("GPT-6.3-Astra high · ~/dir ·
+# <task title>") and then the "? for shortcuts" line. CAO finds the footer by walking up
+# from the last footer-looking line over blank lines only, so it stopped at the status
+# line and left the composer's placeholder ("› Ask Codex to do anything") above the
+# cutoff, where it reads as the latest user message with no reply after it. A finished
+# turn was therefore IDLE, never COMPLETED, and IDLE only ends a step once the agent was
+# seen working -- which the latched status never showed. On agents-swarm#33 Codex wrote
+# its findings in 43 s and the step sat out the full 900 s, in both rounds. The walk now
+# also crosses status lines and rules. Checked on saved 0.177.3 frames: idle at start,
+# PROCESSING under the spinner, COMPLETED after the reply (IDLE before this). Bound to
+# CODEX_VERSION: re-check the footer shape before bumping the pin.
+RUN python -c 'import cli_agent_orchestrator.providers.codex as m; \
+p = m.__file__; s = open(p, encoding="utf-8").read(); \
+old = "        if not line.strip():\n            footer_start_idx = j\n"; \
+new = "        if not line.strip(\" ─\") or re.search(TUI_FOOTER_PATTERN, line):\n            footer_start_idx = j\n"; \
+assert s.count(old) == 1, "codex.py no longer has the unpatched footer walk: re-check whether this step is still needed"; \
+open(p, "w", encoding="utf-8").write(s.replace(old, new))'
+
 # Same treatment for Claude Code, whose defect has no upstream fix at all. The idle
 # prompt was any ">" or "❯" followed by whitespace, anywhere in the buffer, and once a
 # long thinking phase has scrolled the input box's separators out of the window that
