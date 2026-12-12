@@ -70,15 +70,23 @@ open(p, "w", encoding="utf-8").write(s.replace(old, new))'
 # turn was therefore IDLE, never COMPLETED, and IDLE only ends a step once the agent was
 # seen working -- which the latched status never showed. On agents-swarm#33 Codex wrote
 # its findings in 43 s and the step sat out the full 900 s, in both rounds. The walk now
-# also crosses status lines and rules. Checked on saved 0.177.3 frames: idle at start,
-# PROCESSING under the spinner, COMPLETED after the reply (IDLE before this). Bound to
-# CODEX_VERSION: re-check the footer shape before bumping the pin.
+# also crosses status lines and rules, and may go six lines up, not three: three was
+# exactly the 0.177.3 footer, so one more row of chrome would have brought the stall
+# back. Having stopped at the composer it also takes the rule above it, which otherwise
+# ends the extracted reply with a line of "─". tests/test_codex_footer.py runs the
+# patched detector on saved 0.177.3 frames. Bound to CODEX_VERSION: re-check the footer
+# shape before bumping the pin.
 RUN python -c 'import cli_agent_orchestrator.providers.codex as m; \
 p = m.__file__; s = open(p, encoding="utf-8").read(); \
-old = "        if not line.strip():\n            footer_start_idx = j\n"; \
-new = "        if not line.strip(\" ─\") or re.search(TUI_FOOTER_PATTERN, line):\n            footer_start_idx = j\n"; \
-assert s.count(old) == 1, "codex.py no longer has the unpatched footer walk: re-check whether this step is still needed"; \
-open(p, "w", encoding="utf-8").write(s.replace(old, new))'
+edits = [ \
+  ("        if not line.strip():\n            footer_start_idx = j\n", \
+   "        if not line.strip(\" ─\") or re.search(TUI_FOOTER_PATTERN, line):\n            footer_start_idx = j\n"), \
+  ("max(footer_start_idx - 4, -1)", "max(footer_start_idx - 7, -1)"), \
+  ("            footer_start_idx = j\n            break\n", \
+   "            footer_start_idx = j - 1 if j > 0 and all_lines[j - 1].strip() and not all_lines[j - 1].strip(\" ─\") else j\n            break\n"), \
+]; \
+assert all(s.count(old) == 1 for old, _ in edits), "codex.py no longer has the unpatched footer walk: re-check whether this step is still needed"; \
+[s := s.replace(old, new) for old, new in edits]; open(p, "w", encoding="utf-8").write(s)'
 
 # Same treatment for Claude Code, whose defect has no upstream fix at all. The idle
 # prompt was any ">" or "❯" followed by whitespace, anywhere in the buffer, and once a
