@@ -77,6 +77,14 @@ class Footer(unittest.TestCase):
         self.assertNotIn("─", reply)
         self.assertNotIn("Ask Codex", reply)
 
+    def test_a_reply_that_reads_like_a_footer_comes_back_whole(self):
+        # "N% left" is how CAO knows a status bar, so the cutoff lands inside this reply;
+        # with no composer after it, that is not a footer to stop at.
+        for tail in ("\n›", ""):
+            pane = "• Backup finished.\n  Only 5% left on disk. Cleanup failed." + tail
+            reply = provider().extract_last_message_from_script(pane)
+            self.assertEqual(reply, "Backup finished.\n  Only 5% left on disk. Cleanup failed.")
+
 
 def footer_step():
     """The Dockerfile's footer step as `docker history` records it: one line."""
