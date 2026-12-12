@@ -85,6 +85,17 @@ class Footer(unittest.TestCase):
             reply = provider().extract_last_message_from_script(pane)
             self.assertEqual(reply, "Backup finished.\n  Only 5% left on disk. Cleanup failed.")
 
+    def test_so_does_one_that_quotes_a_prompt(self):
+        # Reply lines are indented; the composer is not.
+        for quoted in ("  ❯ df -h /", "  › Cleanup step"):
+            body = "Backup finished.\n  Only 5% left on disk.\n" + quoted + "\n  Cleanup failed."
+            self.assertEqual(provider().extract_last_message_from_script("• " + body), body)
+
+    def test_an_empty_composer_between_rules_is_a_footer_too(self):
+        pane = ("• done\n────────\n›\n────────\n"
+                "  GPT-6.3-Astra low · ~/workspace\n  ? for shortcuts")
+        self.assertEqual(provider().extract_last_message_from_script(pane), "done")
+
 
 def footer_step():
     """The Dockerfile's footer step as `docker history` records it: one line."""
