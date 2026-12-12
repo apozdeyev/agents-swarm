@@ -65,6 +65,22 @@ wait_healthy() {
   echo " timed out"; docker compose logs --tail 40 "$C"; return 1
 }
 
+# This script changes on `git pull`, the container only on `./cao up`. An older Codex
+# rejects the model the probe now names, and that would be reported as a dead login.
+# Prints what is stale, or nothing. A version that cannot be read prints nothing too
+# (`|| true`: under errexit and pipefail the assignment would end the script unheard),
+# so the caller goes on to its network and login diagnosis. Only a `codex-cli <digit>`
+# line counts: a failed exec can put its own complaint on stdout, and the second word
+# of that is not a version.
+codex_stale() {
+  local want have
+  want=$(sed -n 's/.*CODEX_VERSION: *"\(.*\)".*/\1/p' docker-compose.yml)
+  have=$(docker compose exec -T "$C" codex --version 2>/dev/null | awk '/^codex-cli [0-9]/{print $2}' || true)
+  if [ -n "$want" ] && [ -n "$have" ] && [ "$have" != "$want" ]; then
+    echo "the $C container has codex-cli $have and this checkout pins $want: run ./cao up"
+  fi
+}
+
 # A probe fails the same way with no network as with no login, and Docker Desktop's
 # resolver does drop out for minutes at a time: `./cao status` then reported all three
 # logins gone while the credentials were intact. Ask the resolver before blaming the login.
@@ -73,15 +89,9 @@ probe_failed() {
   # A stopped container fails the lookup below too, and would be reported as a DNS outage.
   docker compose exec -T "$C" true >/dev/null 2>&1 \
     || { echo "the $C container is not running: run ./cao up, then retry" >&2; exit 1; }
-  # This script changes on `git pull`, the container only on `./cao up`. An older Codex
-  # rejects the model the probe now names, and that would be reported as a dead login.
   if [ "$1" = codex ]; then
-    want=$(sed -n 's/.*CODEX_VERSION: *"\(.*\)".*/\1/p' docker-compose.yml)
-    have=$(docker compose exec -T "$C" codex --version 2>/dev/null | awk '{print $2}')
-    if [ -n "$want" ] && [ -n "$have" ] && [ "$have" != "$want" ]; then
-      echo "the $C container has codex-cli $have and this checkout pins $want, so the login was not checked: run ./cao up, then retry" >&2
-      exit 1
-    fi
+    stale=$(codex_stale)
+    [ -z "$stale" ] || { echo "codex was not checked: $stale, then retry" >&2; exit 1; }
   fi
   if docker compose exec -T "$C" getent hosts "$2" >/dev/null 2>&1; then
     echo "$1 is not logged in: run ./cao login-$1, then retry" >&2
@@ -167,14 +177,14 @@ case "$cmd" in
     exit 1 ;;
   status)
     docker compose ps
-    docker compose exec -T "$C" sh -c '
+    docker compose exec -T -e STALE="$(codex_stale)" "$C" sh -c '
       echo "user:   $(id -un) (uid $(id -u))"
       echo "tmux:   $(tmux -V)"
       # Same distinction as probe_failed above: a host that does not resolve means the
       # login was never checked.
       why() { getent hosts "$1" >/dev/null 2>&1 && echo "NOT logged in" || echo "no network ($1 does not resolve), login not checked"; }
       echo "claude: $('"$PROBE_CLAUDE"' && echo authenticated || why api.anthropic.com)"
-      echo "codex:  $('"$PROBE_CODEX"' && echo authenticated || why "$('"$CODEX_HOST"')")"
+      echo "codex:  $('"$PROBE_CODEX"' && echo authenticated || { [ -z "$STALE" ] && why "$('"$CODEX_HOST"')" || echo "not checked: $STALE"; })"
       echo "gh:     $(gh auth status >/dev/null 2>&1 && echo authenticated || why api.github.com)"
       echo "opencode: $(cao-deepseek-probe 2>&1)"' ;;
   *) usage; [ -z "$cmd" ] && exit 0 || exit 1 ;;
