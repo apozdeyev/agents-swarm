@@ -85,6 +85,29 @@ class Footer(unittest.TestCase):
             reply = provider().extract_last_message_from_script(pane)
             self.assertEqual(reply, "Backup finished.\n  Only 5% left on disk. Cleanup failed.")
 
+    def test_so_does_one_that_quotes_a_prompt(self):
+        # Reply lines are indented; the composer is not.
+        for quoted in ("  ❯ df -h /", "  › Cleanup step"):
+            body = "Backup finished.\n  Only 5% left on disk.\n" + quoted + "\n  Cleanup failed."
+            self.assertEqual(provider().extract_last_message_from_script("• " + body), body)
+
+    def test_an_empty_composer_between_rules_is_a_footer_too(self):
+        pane = ("• done\n────────\n›\n────────\n"
+                "  GPT-6.3-Astra low · ~/workspace\n  ? for shortcuts")
+        self.assertEqual(provider().extract_last_message_from_script(pane), "done")
+
+    def test_the_footer_never_moves_the_end_past_an_earlier_empty_prompt(self):
+        pane = ("• done\n›\nSession closed.\n────\n› Ask Codex to do anything\n────\n"
+                "  GPT-6.3-Astra low · ~/workspace\n  ? for shortcuts")
+        self.assertEqual(provider().extract_last_message_from_script(pane), "done")
+
+    def test_only_a_prompt_in_column_0_is_the_composer(self):
+        # The same pane twice, apart from the indent of the "›" line under the rule.
+        pane = "• Backup finished.\n────\n%s› some quoted line\n  cleanup done · ~/workspace"
+        extract = provider().extract_last_message_from_script
+        self.assertEqual(extract(pane % ""), "Backup finished.")
+        self.assertEqual(extract(pane % "  "), (pane % "  ")[2:])
+
 
 def footer_step():
     """The Dockerfile's footer step as `docker history` records it: one line."""
