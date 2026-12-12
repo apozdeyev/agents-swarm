@@ -5,7 +5,7 @@ services:
       args:
         CAO_VERSION: "2.5.0"
         CLAUDE_VERSION: "2.1.283"
-        CODEX_VERSION: "0.157.1"
+        CODEX_VERSION: "0.177.3"
         OPENCODE_VERSION: "1.18.29"
     image: cao:dev
     container_name: cao
