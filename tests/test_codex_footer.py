@@ -96,6 +96,18 @@ class Footer(unittest.TestCase):
                 "  GPT-6.3-Astra low · ~/workspace\n  ? for shortcuts")
         self.assertEqual(provider().extract_last_message_from_script(pane), "done")
 
+    def test_the_footer_never_moves_the_end_past_an_earlier_empty_prompt(self):
+        pane = ("• done\n›\nSession closed.\n────\n› Ask Codex to do anything\n────\n"
+                "  GPT-6.3-Astra low · ~/workspace\n  ? for shortcuts")
+        self.assertEqual(provider().extract_last_message_from_script(pane), "done")
+
+    def test_only_a_prompt_in_column_0_is_the_composer(self):
+        # The same pane twice, apart from the indent of the "›" line under the rule.
+        pane = "• Backup finished.\n────\n%s› some quoted line\n  cleanup done · ~/workspace"
+        extract = provider().extract_last_message_from_script
+        self.assertEqual(extract(pane % ""), "Backup finished.")
+        self.assertEqual(extract(pane % "  "), (pane % "  ")[2:])
+
 
 def footer_step():
     """The Dockerfile's footer step as `docker history` records it: one line."""

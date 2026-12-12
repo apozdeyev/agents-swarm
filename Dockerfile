@@ -81,7 +81,8 @@ open(p, "w", encoding="utf-8").write(s.replace(old, new))'
 # at the composer, "›" in column 0, with nothing but rules before it. The cutoff is
 # found by text ("N% left", "· ~/"), and a reply ending "Only 5% left on disk." put it
 # mid-reply and lost the rest; looking for a prompt glyph anywhere after it was not
-# enough either, since a reply can quote one ("  ❯ df -h"). tests/test_codex_footer.py runs the patched detector on saved 0.177.3 frames, and
+# enough either, since a reply can quote one ("  ❯ df -h"). It only ever shortens: an
+# empty prompt further up has already ended the reply. tests/test_codex_footer.py runs the patched detector on saved 0.177.3 frames, and
 # fails when the image was built from another version of this step. Bound to
 # CODEX_VERSION: re-check the footer shape before bumping the pin.
 RUN python -c 'import cli_agent_orchestrator.providers.codex as m; \
@@ -93,7 +94,7 @@ edits = [ \
   ("            footer_start_idx = j\n            break\n", \
    "            footer_start_idx = j - 1 if j > 0 and all_lines[j - 1].strip() and not all_lines[j - 1].strip(\" ─\") else j\n            break\n"), \
   ("        end_pos = start_pos + idle_after.start() if idle_after else len(clean_output)\n", \
-   "        end_pos = start_pos + idle_after.start() if idle_after else len(clean_output)\n        end_pos = max(start_pos, cutoff_pos) if re.match(r\"(?:[ ─]*\\n)*›\", clean_output[cutoff_pos:]) else end_pos\n"), \
+   "        end_pos = start_pos + idle_after.start() if idle_after else len(clean_output)\n        end_pos = min(end_pos, max(start_pos, cutoff_pos)) if re.match(r\"(?:[ ─]*\\n)*›\", clean_output[cutoff_pos:]) else end_pos\n"), \
 ]; \
 assert all(s.count(old) == 1 for old, _ in edits), "codex.py no longer has the unpatched footer walk: re-check whether this step is still needed"; \
 [s := s.replace(old, new) for old, new in edits]; open(p, "w", encoding="utf-8").write(s)'
