@@ -69,11 +69,13 @@ wait_healthy() {
 # rejects the model the probe now names, and that would be reported as a dead login.
 # Prints what is stale, or nothing. A version that cannot be read prints nothing too
 # (`|| true`: under errexit and pipefail the assignment would end the script unheard),
-# so the caller goes on to its network and login diagnosis.
+# so the caller goes on to its network and login diagnosis. Only a `codex-cli <digit>`
+# line counts: a failed exec can put its own complaint on stdout, and the second word
+# of that is not a version.
 codex_stale() {
   local want have
   want=$(sed -n 's/.*CODEX_VERSION: *"\(.*\)".*/\1/p' docker-compose.yml)
-  have=$(docker compose exec -T "$C" codex --version 2>/dev/null | awk '{print $2}' || true)
+  have=$(docker compose exec -T "$C" codex --version 2>/dev/null | awk '/^codex-cli [0-9]/{print $2}' || true)
   if [ -n "$want" ] && [ -n "$have" ] && [ "$have" != "$want" ]; then
     echo "the $C container has codex-cli $have and this checkout pins $want: run ./cao up"
   fi
