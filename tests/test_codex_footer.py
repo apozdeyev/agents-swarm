@@ -9,13 +9,16 @@ The frames are `tmux capture-pane` output of codex-cli 0.177.3 at start, under t
 spinner and after the reply.
 
 CAO lives in the image, not on the host: there this file runs itself inside `cao:dev`,
-and skips when Docker or the image is missing.
+and skips when Docker or the image is missing. An image built before the Dockerfile's
+footer step was last edited is a failure, not a pass on the old patch: run ./cao up.
 """
 import os
+import re
 import subprocess
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+DOCKERFILE = os.path.join(os.path.dirname(HERE), "Dockerfile")
 FRAMES = os.path.join(HERE, "fixtures", "codex-0.177.3")
 IMAGE = "cao:dev"
 
@@ -65,23 +68,48 @@ class Footer(unittest.TestCase):
         self.assertIn("done", reply)
         self.assertNotIn("─", reply)
 
+    def test_nor_does_it_carry_the_footer_once_the_task_has_scrolled_away(self):
+        # A long turn pushes the "› <task>" line out of what CAO captures, and extraction
+        # then starts from the last "•" instead of from the task.
+        lines = [line for line in frame("completed") if not line.startswith("› Run")]
+        reply = provider().extract_last_message_from_script("\n".join(lines).rstrip())
+        self.assertIn("done", reply)
+        self.assertNotIn("─", reply)
+        self.assertNotIn("Ask Codex", reply)
+
+
+def footer_step():
+    """The Dockerfile's footer step as `docker history` records it: one line."""
+    with open(DOCKERFILE, encoding="utf-8") as f:
+        steps = re.findall(r"^RUN (python -c '(?:.*\\\n)*.*)$", f.read(), re.M)
+    (step,) = [s for s in steps if "footer_start_idx" in s]
+    return step.replace("\\\n", "")
+
 
 @unittest.skipIf(CodexProvider is not None, "already inside the image")
 class InImage(unittest.TestCase):
+    def docker(self, *args):
+        return subprocess.run(("docker",) + args, capture_output=True, text=True, timeout=300)
+
     def test_footer_tests_pass_inside_the_image(self):
         try:
-            found = subprocess.run(["docker", "image", "inspect", IMAGE],
-                                   capture_output=True, timeout=60).returncode == 0
+            found = self.docker("image", "inspect", IMAGE).returncode == 0
         except (OSError, subprocess.TimeoutExpired):
             found = False
         if not found:
             self.skipTest("no %s image: run ./cao up" % IMAGE)
-        run = subprocess.run(
-            ["docker", "run", "--rm", "-v", HERE + ":/t:ro", "--entrypoint", "python", IMAGE,
-             "-m", "unittest", "discover", "-s", "/t", "-p", "test_codex_footer.py"],
-            capture_output=True, text=True, timeout=300)
+        history = self.docker("history", "--no-trunc", "--format", "{{.CreatedBy}}", IMAGE)
+        self.assertIn(footer_step(), history.stdout,
+                      "%s was not built from this Dockerfile's footer step: run ./cao up" % IMAGE)
+        # Only Footer, and every one of its tests: a CAO that no longer imports skips
+        # them all and unittest still exits 0.
+        run = self.docker("run", "--rm", "-v", HERE + ":/t:ro", "--entrypoint", "python", IMAGE,
+                          "-m", "unittest", "discover", "-s", "/t", "-p", "test_codex_footer.py",
+                          "-k", ".Footer.")
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertNotIn("skipped=3", run.stderr)
+        expected = len(unittest.defaultTestLoader.getTestCaseNames(Footer))
+        self.assertIn("Ran %d tests" % expected, run.stderr)
+        self.assertNotIn("skipped", run.stderr)
 
 
 if __name__ == "__main__":

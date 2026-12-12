@@ -73,9 +73,13 @@ open(p, "w", encoding="utf-8").write(s.replace(old, new))'
 # also crosses status lines and rules, and may go six lines up, not three: three was
 # exactly the 0.177.3 footer, so one more row of chrome would have brought the stall
 # back. Having stopped at the composer it also takes the rule above it, which otherwise
-# ends the extracted reply with a line of "─". tests/test_codex_footer.py runs the
-# patched detector on saved 0.177.3 frames. Bound to CODEX_VERSION: re-check the footer
-# shape before bumping the pin.
+# ends the extracted reply with a line of "─". The reply has a second way out that never
+# used the cutoff: once a long turn has pushed the task out of the capture, extraction
+# reads from the last "•" to an EMPTY prompt, and the 0.177 composer always holds its
+# placeholder, so the whole footer came back as reply. That path now stops at the cutoff
+# too. tests/test_codex_footer.py runs the patched detector on saved 0.177.3 frames, and
+# fails when the image was built from another version of this step. Bound to
+# CODEX_VERSION: re-check the footer shape before bumping the pin.
 RUN python -c 'import cli_agent_orchestrator.providers.codex as m; \
 p = m.__file__; s = open(p, encoding="utf-8").read(); \
 edits = [ \
@@ -84,6 +88,8 @@ edits = [ \
   ("max(footer_start_idx - 4, -1)", "max(footer_start_idx - 7, -1)"), \
   ("            footer_start_idx = j\n            break\n", \
    "            footer_start_idx = j - 1 if j > 0 and all_lines[j - 1].strip() and not all_lines[j - 1].strip(\" ─\") else j\n            break\n"), \
+  ("        end_pos = start_pos + idle_after.start() if idle_after else len(clean_output)\n", \
+   "        end_pos = start_pos + idle_after.start() if idle_after else len(clean_output)\n        end_pos = max(start_pos, min(end_pos, cutoff_pos))\n"), \
 ]; \
 assert all(s.count(old) == 1 for old, _ in edits), "codex.py no longer has the unpatched footer walk: re-check whether this step is still needed"; \
 [s := s.replace(old, new) for old, new in edits]; open(p, "w", encoding="utf-8").write(s)'
